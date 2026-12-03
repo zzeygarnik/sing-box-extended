@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -24,6 +25,7 @@ import (
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/service"
+	"github.com/sagernet/sing/service/filemanager"
 )
 
 var (
@@ -49,6 +51,21 @@ type Endpoint struct {
 }
 
 func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.WireGuardEndpointOptions) (adapter.Endpoint, error) {
+	readKeyFile := func(path string) ([]byte, error) {
+		return filemanager.ReadFile(ctx, path)
+	}
+	privateKey, keyErr := resolveKey(options.PrivateKey, options.PrivateKeyPath, readKeyFile)
+	if keyErr != nil {
+		return nil, E.Cause(keyErr, "load WireGuard private key")
+	}
+	peers := slices.Clone(options.Peers)
+	for index := range peers {
+		peer := &peers[index]
+		peer.PreSharedKey, keyErr = resolveKey(peer.PreSharedKey, peer.PreSharedKeyPath, readKeyFile)
+		if keyErr != nil {
+			return nil, E.Cause(keyErr, "load WireGuard preshared key for peer ", index)
+		}
+	}
 	ep := &Endpoint{
 		Adapter:        endpoint.NewAdapterWithDialerOptions(C.TypeWireGuard, tag, []string{N.NetworkTCP, N.NetworkUDP}, options.DialerOptions),
 		ctx:            ctx,
@@ -139,12 +156,12 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 		Name:       options.Name,
 		MTU:        options.MTU,
 		Address:    options.Address,
-		PrivateKey: options.PrivateKey,
+		PrivateKey: privateKey,
 		ListenPort: options.ListenPort,
 		ResolvePeer: func(domain string) ([]netip.Addr, error) {
 			return ep.dnsRouter.Lookup(ctx, domain, outboundDialer.(dialer.ResolveDialer).QueryOptions())
 		},
-		Peers: common.Map(options.Peers, func(it option.WireGuardPeer) wireguard.PeerOptions {
+		Peers: common.Map(peers, func(it option.WireGuardPeer) wireguard.PeerOptions {
 			return wireguard.PeerOptions{
 				Endpoint:                    M.ParseSocksaddrHostPort(it.Address, it.Port),
 				PublicKey:                   it.PublicKey,
