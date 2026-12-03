@@ -45,7 +45,15 @@ type Endpoint struct {
 	dnsRouter      adapter.DNSRouter
 	logger         logger.ContextLogger
 	localAddresses []netip.Prefix
+	pqAddrs        atomic.Pointer[[]netip.Prefix]
 	endpoint       *wireguard.Endpoint
+	active         atomic.Pointer[wireguard.Endpoint]
+	baseOptions    wireguard.EndpointOptions
+	pqCfg          *pqConfig
+	pqMu           sync.Mutex
+	ephemeral      *wireguard.Endpoint
+	pqCancel       context.CancelFunc
+	pqDone         chan struct{}
 	bindAccess     sync.Mutex
 	started        atomic.Bool
 }
@@ -64,6 +72,25 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 		peer.PreSharedKey, keyErr = resolveKey(peer.PreSharedKey, peer.PreSharedKeyPath, readKeyFile)
 		if keyErr != nil {
 			return nil, E.Cause(keyErr, "load WireGuard preshared key for peer ", index)
+		}
+	}
+	pqCfg, pqErr := parsePQConfig(options.PQ, readKeyFile)
+	if pqErr != nil {
+		return nil, E.Cause(pqErr, "configure WireGuard PQ-PSK")
+	}
+	if pqCfg != nil {
+		if options.System {
+			return nil, E.New("WireGuard PQ-PSK requires gvisor userspace mode (system=false)")
+		}
+		if len(peers) != 1 {
+			return nil, E.New("WireGuard PQ-PSK requires exactly one peer")
+		}
+		// Ensure full-MTU hybrid TLS ClientHello packets fit under 1500-byte outer MTU after AWG S4 padding.
+		if options.Amnezia != nil && options.Amnezia.S4 > 0 {
+			safeMTU := uint32(1400 - options.Amnezia.S4)
+			if options.MTU == 0 || options.MTU > safeMTU {
+				options.MTU = safeMTU
+			}
 		}
 	}
 	ep := &Endpoint{
@@ -124,7 +151,7 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 		}
 	}
 	networkManager := service.FromContext[adapter.NetworkManager](ctx)
-	wgEndpoint, err := wireguard.NewEndpoint(wireguard.EndpointOptions{
+	baseOptions := wireguard.EndpointOptions{
 		Context:         ctx,
 		Logger:          logger,
 		System:          options.System,
@@ -174,11 +201,17 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 		PreallocatedBuffersPerPool: options.PreallocatedBuffersPerPool,
 		DisablePauses:              options.DisablePauses,
 		Amnezia:                    amnezia,
-	})
+	}
+	wgEndpoint, err := wireguard.NewEndpoint(baseOptions)
 	if err != nil {
 		return nil, err
 	}
+	ep.baseOptions = baseOptions
+	ep.pqCfg = pqCfg
 	ep.endpoint = wgEndpoint
+	ep.active.Store(wgEndpoint)
+	addrs := slices.Clone(ep.localAddresses)
+	ep.pqAddrs.Store(&addrs)
 	return ep, nil
 }
 
@@ -192,6 +225,12 @@ func (w *Endpoint) Start(stage adapter.StartStage) error {
 			return err
 		}
 		w.started.Store(true)
+		if w.pqCfg != nil {
+			pqCtx, cancel := context.WithCancel(w.ctx)
+			w.pqCancel = cancel
+			w.pqDone = make(chan struct{})
+			go w.runPQLoop(pqCtx)
+		}
 	}
 	return nil
 }
@@ -200,7 +239,20 @@ func (w *Endpoint) Close() error {
 	w.bindAccess.Lock()
 	w.started.Store(false)
 	w.bindAccess.Unlock()
-	return w.endpoint.Close()
+	if w.pqCancel != nil {
+		w.pqCancel()
+		<-w.pqDone
+	}
+	w.pqMu.Lock()
+	eph := w.ephemeral
+	w.ephemeral = nil
+	w.active.Store(w.endpoint)
+	w.pqMu.Unlock()
+	var ephErr error
+	if eph != nil {
+		ephErr = eph.Close()
+	}
+	return E.Errors(ephErr, w.endpoint.Close())
 }
 
 func (w *Endpoint) InterfaceUpdated(ctx context.Context) {
@@ -216,10 +268,111 @@ func (w *Endpoint) updateBind(ctx context.Context) {
 	if ctx.Err() != nil || !w.started.Load() {
 		return
 	}
-	err := w.endpoint.BindUpdate()
-	if err != nil {
+	if err := w.endpoint.BindUpdate(); err != nil {
 		w.logger.Error(E.Cause(err, "update bind"))
 	}
+	w.pqMu.Lock()
+	eph := w.ephemeral
+	w.pqMu.Unlock()
+	if eph != nil {
+		if err := eph.BindUpdate(); err != nil {
+			w.logger.Error(E.Cause(err, "update PQ bind"))
+		}
+	}
+}
+
+func (w *Endpoint) isLocalAddress(addr netip.Addr) bool {
+	if ptr := w.pqAddrs.Load(); ptr != nil {
+		for _, localPrefix := range *ptr {
+			if localPrefix.Contains(addr) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (w *Endpoint) runPQLoop(ctx context.Context) {
+	defer close(w.pqDone)
+	backoff := time.Second
+	for {
+		if err := w.enrollAndActivate(ctx); err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			w.logger.Warn("WireGuard PQ-PSK enrollment failed, keeping bootstrap: ", err)
+			timer := time.NewTimer(backoff)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			if backoff < 30*time.Second {
+				backoff = min(backoff*2, 30*time.Second)
+			}
+			continue
+		}
+		backoff = time.Second
+		timer := time.NewTimer(w.pqCfg.rotateInterval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
+}
+
+func (w *Endpoint) enrollAndActivate(ctx context.Context) error {
+	prefix, privB64, pskB64, err := enrollPQ(ctx, w.endpoint.DialContext, w.pqCfg)
+	if err != nil {
+		return err
+	}
+	epOpts := w.baseOptions
+	epOpts.Address = []netip.Prefix{prefix}
+	epOpts.PrivateKey = privB64
+	epOpts.ListenPort = 0
+	epOpts.Peers = slices.Clone(w.baseOptions.Peers)
+	epOpts.Peers[0].PreSharedKey = pskB64
+
+	newEp, err := wireguard.NewEndpoint(epOpts)
+	if err != nil {
+		return E.Cause(err, "create ephemeral PQ WireGuard endpoint")
+	}
+	if err := newEp.Start(false); err != nil {
+		_ = newEp.Close()
+		return E.Cause(err, "start ephemeral PQ WireGuard endpoint")
+	}
+	if err := newEp.Start(true); err != nil {
+		_ = newEp.Close()
+		return E.Cause(err, "post-start ephemeral PQ WireGuard endpoint")
+	}
+
+	w.pqMu.Lock()
+	if ctx.Err() != nil {
+		w.pqMu.Unlock()
+		_ = newEp.Close()
+		return ctx.Err()
+	}
+	old := w.ephemeral
+	w.ephemeral = newEp
+	addrs := append(slices.Clone(w.localAddresses), prefix)
+	w.pqAddrs.Store(&addrs)
+	w.active.Store(newEp)
+	w.pqMu.Unlock()
+
+	w.logger.Info("WireGuard PQ-PSK active on ", prefix)
+	if old != nil {
+		timer := time.NewTimer(3 * time.Second)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+		case <-timer.C:
+		}
+		_ = old.Close()
+	}
+	return nil
 }
 
 func (w *Endpoint) PreMatchFlow(network string, destination netip.Addr) adapter.PreMatchAction {
@@ -243,10 +396,8 @@ func (w *Endpoint) DetachReturn(returnPath tun.Return) error {
 }
 
 func (w *Endpoint) JudgeFlow(network uint8, source netip.AddrPort, destination netip.AddrPort, firstPacket []byte) tun.FlowVerdict {
-	for _, localPrefix := range w.localAddresses {
-		if localPrefix.Contains(destination.Addr()) {
-			return tun.FlowVerdict{Action: tun.ActionAccept}
-		}
+	if w.isLocalAddress(destination.Addr()) {
+		return tun.FlowVerdict{Action: tun.ActionAccept}
 	}
 	return adapter.JudgeFlow(w.router, w.Tag(), w.Type(), network, source, destination, firstPacket)
 }
@@ -268,7 +419,7 @@ func (w *Endpoint) WritePackets(packets [][]byte) error {
 	if !w.started.Load() {
 		return E.New("WireGuard is not ready yet")
 	}
-	return w.endpoint.WritePackets(packets)
+	return w.active.Load().WritePackets(packets)
 }
 
 func (w *Endpoint) NewConnectionEx(ctx context.Context, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
@@ -276,15 +427,12 @@ func (w *Endpoint) NewConnectionEx(ctx context.Context, conn net.Conn, source M.
 	metadata.Inbound = w.Tag()
 	metadata.InboundType = w.Type()
 	metadata.Source = source
-	for _, localPrefix := range w.localAddresses {
-		if localPrefix.Contains(destination.Addr) {
-			metadata.OriginDestination = destination
-			if destination.Addr.Is4() {
-				destination.Addr = netip.AddrFrom4([4]uint8{127, 0, 0, 1})
-			} else {
-				destination.Addr = netip.IPv6Loopback()
-			}
-			break
+	if w.isLocalAddress(destination.Addr) {
+		metadata.OriginDestination = destination
+		if destination.Addr.Is4() {
+			destination.Addr = netip.AddrFrom4([4]uint8{127, 0, 0, 1})
+		} else {
+			destination.Addr = netip.IPv6Loopback()
 		}
 	}
 	metadata.Destination = destination
@@ -299,16 +447,14 @@ func (w *Endpoint) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn,
 	metadata.InboundType = w.Type()
 	metadata.Source = source
 	metadata.Destination = destination
-	for _, localPrefix := range w.localAddresses {
-		if localPrefix.Contains(destination.Addr) {
-			metadata.OriginDestination = destination
-			if destination.Addr.Is4() {
-				metadata.Destination.Addr = netip.AddrFrom4([4]uint8{127, 0, 0, 1})
-			} else {
-				metadata.Destination.Addr = netip.IPv6Loopback()
-			}
-			conn = bufio.NewNATPacketConn(bufio.NewNetPacketConn(conn), metadata.OriginDestination, metadata.Destination)
+	if w.isLocalAddress(destination.Addr) {
+		metadata.OriginDestination = destination
+		if destination.Addr.Is4() {
+			metadata.Destination.Addr = netip.AddrFrom4([4]uint8{127, 0, 0, 1})
+		} else {
+			metadata.Destination.Addr = netip.IPv6Loopback()
 		}
+		conn = bufio.NewNATPacketConn(bufio.NewNetPacketConn(conn), metadata.OriginDestination, metadata.Destination)
 	}
 	w.logger.InfoContext(ctx, "inbound packet connection from ", source)
 	w.logger.InfoContext(ctx, "inbound packet connection to ", destination)
@@ -325,16 +471,17 @@ func (w *Endpoint) DialContext(ctx context.Context, network string, destination 
 	if !w.started.Load() {
 		return nil, E.New("WireGuard is not ready yet")
 	}
+	ep := w.active.Load()
 	if destination.IsDomain() {
 		destinationAddresses, err := w.dnsRouter.Lookup(ctx, destination.Fqdn, adapter.DNSQueryOptions{})
 		if err != nil {
 			return nil, err
 		}
-		return N.DialSerial(ctx, w.endpoint, network, destination, destinationAddresses)
+		return N.DialSerial(ctx, ep, network, destination, destinationAddresses)
 	} else if !destination.Addr.IsValid() {
 		return nil, E.New("invalid destination: ", destination)
 	}
-	return w.endpoint.DialContext(ctx, network, destination)
+	return ep.DialContext(ctx, network, destination)
 }
 
 func (w *Endpoint) ListenPacketWithDestination(ctx context.Context, destination M.Socksaddr) (net.PacketConn, netip.Addr, error) {
@@ -342,18 +489,19 @@ func (w *Endpoint) ListenPacketWithDestination(ctx context.Context, destination 
 	if !w.started.Load() {
 		return nil, netip.Addr{}, E.New("WireGuard is not ready yet")
 	}
+	ep := w.active.Load()
 	if destination.IsDomain() {
 		destinationAddresses, err := w.dnsRouter.Lookup(ctx, destination.Fqdn, adapter.DNSQueryOptions{})
 		if err != nil {
 			return nil, netip.Addr{}, err
 		}
-		packetConn, destinationAddress, err := N.ListenSerial(ctx, w.endpoint, destination, destinationAddresses)
+		packetConn, destinationAddress, err := N.ListenSerial(ctx, ep, destination, destinationAddresses)
 		if err != nil {
 			return nil, netip.Addr{}, err
 		}
 		return iponly.NewPacketConn(w.logger, packetConn), destinationAddress, nil
 	}
-	packetConn, err := w.endpoint.ListenPacket(ctx, destination)
+	packetConn, err := ep.ListenPacket(ctx, destination)
 	if err != nil {
 		return nil, netip.Addr{}, err
 	}
@@ -382,5 +530,5 @@ func (w *Endpoint) PreferredAddress(metadata *adapter.InboundContext, address ne
 	if !w.started.Load() {
 		return false
 	}
-	return w.endpoint.Lookup(address) != nil
+	return w.active.Load().Lookup(address) != nil
 }

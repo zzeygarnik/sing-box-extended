@@ -23,7 +23,21 @@ type WireGuardEndpointOptions struct {
 	PreallocatedBuffersPerPool uint32                           `json:"preallocated_buffers_per_pool,omitempty"`
 	DisablePauses              bool                             `json:"disable_pauses,omitempty"`
 	Amnezia                    *WireGuardAmnezia                `json:"amnezia,omitempty"`
+	PQ                         *WireGuardPQOptions              `json:"pq,omitempty"`
 	DialerOptions
+}
+
+type WireGuardPQOptions struct {
+	Enabled        bool               `json:"enabled,omitempty"`
+	Address        string             `json:"address,omitempty"`
+	ServerName     string             `json:"server_name,omitempty"`
+	CA             string             `json:"ca,omitempty"`
+	Cert           string             `json:"cert,omitempty"`
+	Key            string             `json:"key,omitempty"`
+	CAPath         string             `json:"ca_path,omitempty"`
+	CertPath       string             `json:"cert_path,omitempty"`
+	KeyPath        string             `json:"key_path,omitempty"`
+	RotateInterval badoption.Duration `json:"rotate_interval,omitempty"`
 }
 
 type WireGuardPeer struct {
