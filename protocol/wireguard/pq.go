@@ -22,13 +22,19 @@ const (
 	pqEnrollProtocol        = "zgrnk-awg-enroll/1"
 	pqExporterLabel         = "EXPERIMENTAL-zgrnk-awg-psk-v1"
 	pqExchangeLimit         = 15 * time.Second
+	pqProbeTimeout          = 5 * time.Second
+	pqDrainGrace            = 30 * time.Second
 	pqDefaultRotateInterval = 24 * time.Hour
+	pqDefaultHealthInterval = 2 * time.Minute
+	pqReactiveCheckCooldown = 10 * time.Second
 )
 
 type pqConfig struct {
 	serverAddr     M.Socksaddr
 	tlsConfig      *tls.Config
+	strict         bool
 	rotateInterval time.Duration
+	healthInterval time.Duration
 }
 
 func resolvePEM(inline, path string, readFile func(string) ([]byte, error)) ([]byte, error) {
@@ -80,9 +86,15 @@ func parsePQConfig(opts *option.WireGuardPQOptions, readFile func(string) ([]byt
 	if rotate <= 0 {
 		rotate = pqDefaultRotateInterval
 	}
+	health := time.Duration(opts.HealthInterval)
+	if health <= 0 {
+		health = pqDefaultHealthInterval
+	}
 	return &pqConfig{
 		serverAddr:     M.SocksaddrFromNetIP(addrPort),
+		strict:         opts.Strict,
 		rotateInterval: rotate,
+		healthInterval: health,
 		tlsConfig: &tls.Config{
 			MinVersion:             tls.VersionTLS13,
 			MaxVersion:             tls.VersionTLS13,
@@ -149,4 +161,18 @@ func enrollPQ(ctx context.Context, dial func(context.Context, string, M.Socksadd
 	defer clear(privBytes)
 
 	return netip.PrefixFrom(ip, 32), base64.StdEncoding.EncodeToString(privBytes), base64.StdEncoding.EncodeToString(psk), nil
+}
+
+// probePQEndpoint verifies end-to-end handshake and packet flow over an ephemeral
+// PQ WireGuard endpoint by establishing a short TCP connection to the server's
+// in-tunnel PQ listener and immediately closing it.
+func probePQEndpoint(ctx context.Context, dial func(context.Context, string, M.Socksaddr) (net.Conn, error), serverAddr M.Socksaddr) error {
+	probeCtx, cancel := context.WithTimeout(ctx, pqProbeTimeout)
+	defer cancel()
+	conn, err := dial(probeCtx, "tcp", serverAddr)
+	if err != nil {
+		return err
+	}
+	_ = conn.Close()
+	return nil
 }

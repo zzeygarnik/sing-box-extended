@@ -30,9 +30,11 @@ jobs:
           go-version: 1.26.7
           cache: false
       - name: Vet
-        run: go vet ./option/ ./transport/wireguard/
+        run: go vet -tags "with_gvisor,with_wireguard,badlinkname,tfogo_checklinkname0" ./option/ ./transport/wireguard/ ./protocol/wireguard/
       - name: Test
-        run: go test -v ./option/ -run TestWireGuardAmneziaRandomTrailersUnmarshal
+        run: |
+          go test -v -tags "with_gvisor,with_wireguard,badlinkname,tfogo_checklinkname0" -ldflags "-checklinkname=0" ./option/ -run TestWireGuard
+          go test -v -tags "with_gvisor,with_wireguard,badlinkname,tfogo_checklinkname0" -ldflags "-checklinkname=0" ./protocol/wireguard/
 
   android:
     needs: test

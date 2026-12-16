@@ -35,17 +35,20 @@ func TestWireGuardPQOptionsUnmarshal(t *testing.T) {
 		"private_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
 		"pq": {
 			"enabled": true,
+			"strict": true,
 			"address": "10.14.15.1:4433",
 			"server_name": "client.zgrnk.internal",
 			"ca": "pem-ca",
 			"cert": "pem-cert",
 			"key": "pem-key",
-			"rotate_interval": "12h"
+			"rotate_interval": "12h",
+			"health_interval": "1m"
 		}
 	}`), &endpoint)
 	require.NoError(t, err)
 	require.NotNil(t, endpoint.PQ)
 	require.True(t, endpoint.PQ.Enabled)
+	require.True(t, endpoint.PQ.Strict)
 	require.Equal(t, "10.14.15.1:4433", endpoint.PQ.Address)
 	require.Equal(t, "client.zgrnk.internal", endpoint.PQ.ServerName)
 }

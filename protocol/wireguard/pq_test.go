@@ -37,8 +37,24 @@ func TestParsePQConfigInlineAndRejectedFallbacks(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, cfg)
 	require.Equal(t, pqDefaultRotateInterval, cfg.rotateInterval)
+	require.Equal(t, pqDefaultHealthInterval, cfg.healthInterval)
+	require.False(t, cfg.strict)
 	require.Equal(t, []tls.CurveID{tls.X25519MLKEM768}, cfg.tlsConfig.CurvePreferences)
 	require.Equal(t, []string{pqEnrollProtocol}, cfg.tlsConfig.NextProtos)
+
+	strictCfg, err := parsePQConfig(&option.WireGuardPQOptions{
+		Enabled:        true,
+		Strict:         true,
+		Address:        "10.14.15.1:4433",
+		ServerName:     "vps.zgrnk.internal",
+		CA:             string(caPEM),
+		Cert:           string(cliCertPEM),
+		Key:            string(cliKeyPEM),
+		HealthInterval: 30 * 1e9,
+	}, nil)
+	require.NoError(t, err)
+	require.True(t, strictCfg.strict)
+	require.Equal(t, 30*time.Second, strictCfg.healthInterval)
 
 	_, err = parsePQConfig(&option.WireGuardPQOptions{
 		Enabled:    true,
@@ -144,6 +160,43 @@ func TestEnrollPQHandshakeAndKeyDerivation(t *testing.T) {
 	pskRaw, err := base64.StdEncoding.DecodeString(pskB64)
 	require.NoError(t, err)
 	require.True(t, bytes.Equal(srvRes.psk, pskRaw))
+}
+
+func TestProbePQEndpointAndStrictMode(t *testing.T) {
+	t.Parallel()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer ln.Close()
+	go func() {
+		conn, aErr := ln.Accept()
+		if aErr == nil {
+			_ = conn.Close()
+		}
+	}()
+
+	dialOK := func(ctx context.Context, network string, _ M.Socksaddr) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, network, ln.Addr().String())
+	}
+	err = probePQEndpoint(context.Background(), dialOK, M.ParseSocksaddr("10.14.15.1:4433"))
+	require.NoError(t, err)
+
+	dialFail := func(ctx context.Context, _ string, _ M.Socksaddr) (net.Conn, error) {
+		return nil, context.DeadlineExceeded
+	}
+	err = probePQEndpoint(context.Background(), dialFail, M.ParseSocksaddr("10.14.15.1:4433"))
+	require.Error(t, err)
+
+	ep := &Endpoint{pqCfg: &pqConfig{strict: true}}
+	ep.started.Store(true)
+	ep.active.Store(ep.endpoint)
+	_, err = ep.activeEndpoint()
+	require.Error(t, err)
+
+	ep.pqCfg.strict = false
+	got, err := ep.activeEndpoint()
+	require.NoError(t, err)
+	require.Equal(t, ep.endpoint, got)
 }
 
 func testPQIdentities(t *testing.T) ([]byte, tls.Certificate, []byte, []byte) {

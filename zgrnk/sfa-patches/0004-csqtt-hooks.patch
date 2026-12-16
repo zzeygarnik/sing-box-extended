@@ -33,7 +33,7 @@ index 5301bd6..1671410 100644
          fun start() {
 +            // Mutual exclusion with the CSQTT tunnel mode (zgrnk fork): only one VPN
 +            // interface can be active at a time, so starting sing-box stops CSQTT first.
-+            io.nekohasekai.sfa.zgrnk.csqtt.CsqttProcess.stop()
++            io.nekohasekai.sfa.zgrnk.csqtt.CsqttProcess.stopBlocking()
              val intent =
                  runBlocking {
                      withContext(Dispatchers.IO) {

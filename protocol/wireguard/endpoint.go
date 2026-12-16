@@ -52,8 +52,10 @@ type Endpoint struct {
 	pqCfg          *pqConfig
 	pqMu           sync.Mutex
 	ephemeral      *wireguard.Endpoint
+	draining       *wireguard.Endpoint
 	pqCancel       context.CancelFunc
 	pqDone         chan struct{}
+	pqCheckCh      chan struct{}
 	bindAccess     sync.Mutex
 	started        atomic.Bool
 }
@@ -78,19 +80,19 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 	if pqErr != nil {
 		return nil, E.Cause(pqErr, "configure WireGuard PQ-PSK")
 	}
+	// Ensure packets (including 1454 B hybrid TLS ClientHello) fit under 1500-byte outer MTU after AWG S4 padding.
+	if options.Amnezia != nil && options.Amnezia.S4 > 0 && options.Amnezia.S4 < 1200 {
+		safeMTU := uint32(1400 - options.Amnezia.S4)
+		if options.MTU == 0 || options.MTU > safeMTU {
+			options.MTU = safeMTU
+		}
+	}
 	if pqCfg != nil {
 		if options.System {
 			return nil, E.New("WireGuard PQ-PSK requires gvisor userspace mode (system=false)")
 		}
 		if len(peers) != 1 {
 			return nil, E.New("WireGuard PQ-PSK requires exactly one peer")
-		}
-		// Ensure full-MTU hybrid TLS ClientHello packets fit under 1500-byte outer MTU after AWG S4 padding.
-		if options.Amnezia != nil && options.Amnezia.S4 > 0 {
-			safeMTU := uint32(1400 - options.Amnezia.S4)
-			if options.MTU == 0 || options.MTU > safeMTU {
-				options.MTU = safeMTU
-			}
 		}
 	}
 	ep := &Endpoint{
@@ -229,6 +231,7 @@ func (w *Endpoint) Start(stage adapter.StartStage) error {
 			pqCtx, cancel := context.WithCancel(w.ctx)
 			w.pqCancel = cancel
 			w.pqDone = make(chan struct{})
+			w.pqCheckCh = make(chan struct{}, 1)
 			go w.runPQLoop(pqCtx)
 		}
 	}
@@ -243,16 +246,23 @@ func (w *Endpoint) Close() error {
 		w.pqCancel()
 		<-w.pqDone
 	}
+	w.bindAccess.Lock()
 	w.pqMu.Lock()
 	eph := w.ephemeral
 	w.ephemeral = nil
+	drain := w.draining
+	w.draining = nil
 	w.active.Store(w.endpoint)
 	w.pqMu.Unlock()
-	var ephErr error
+	var ephErr, drainErr error
 	if eph != nil {
 		ephErr = eph.Close()
 	}
-	return E.Errors(ephErr, w.endpoint.Close())
+	if drain != nil {
+		drainErr = drain.Close()
+	}
+	w.bindAccess.Unlock()
+	return E.Errors(ephErr, drainErr, w.endpoint.Close())
 }
 
 func (w *Endpoint) InterfaceUpdated(ctx context.Context) {
@@ -278,6 +288,56 @@ func (w *Endpoint) updateBind(ctx context.Context) {
 		if err := eph.BindUpdate(); err != nil {
 			w.logger.Error(E.Cause(err, "update PQ bind"))
 		}
+		w.notifyPQCheck()
+	}
+}
+
+func (w *Endpoint) notifyPQCheck() {
+	if w.pqCheckCh == nil {
+		return
+	}
+	select {
+	case w.pqCheckCh <- struct{}{}:
+	default:
+	}
+}
+
+func (w *Endpoint) currentEphemeral() *wireguard.Endpoint {
+	w.pqMu.Lock()
+	defer w.pqMu.Unlock()
+	return w.ephemeral
+}
+
+func (w *Endpoint) deactivateEphemeral(target *wireguard.Endpoint) {
+	w.bindAccess.Lock()
+	defer w.bindAccess.Unlock()
+	w.pqMu.Lock()
+	if w.ephemeral != target {
+		w.pqMu.Unlock()
+		return
+	}
+	w.ephemeral = nil
+	addrs := slices.Clone(w.localAddresses)
+	w.pqAddrs.Store(&addrs)
+	w.active.Store(w.endpoint)
+	w.pqMu.Unlock()
+	if target != nil {
+		_ = target.Close()
+	}
+}
+
+func (w *Endpoint) closeDraining(target *wireguard.Endpoint) {
+	w.bindAccess.Lock()
+	defer w.bindAccess.Unlock()
+	w.pqMu.Lock()
+	if w.draining != target {
+		w.pqMu.Unlock()
+		return
+	}
+	w.draining = nil
+	w.pqMu.Unlock()
+	if target != nil {
+		_ = target.Close()
 	}
 }
 
@@ -314,14 +374,82 @@ func (w *Endpoint) runPQLoop(ctx context.Context) {
 			continue
 		}
 		backoff = time.Second
-		timer := time.NewTimer(w.pqCfg.rotateInterval)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
+		if !w.monitorEphemeral(ctx) {
 			return
-		case <-timer.C:
 		}
 	}
+}
+
+// monitorEphemeral watches the active ephemeral PQ peer until rotateInterval expires
+// or liveness probing detects that the server lost/evicted the peer. Returns true to
+// trigger re-enrollment, false when ctx is cancelled.
+func (w *Endpoint) monitorEphemeral(ctx context.Context) bool {
+	rotateTimer := time.NewTimer(w.pqCfg.rotateInterval)
+	defer rotateTimer.Stop()
+	healthTimer := time.NewTimer(w.pqCfg.healthInterval)
+	defer healthTimer.Stop()
+	var lastProbe time.Time
+
+	for {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-rotateTimer.C:
+			return true
+		case <-healthTimer.C:
+			if !w.verifyActiveEphemeral(ctx) {
+				return ctx.Err() == nil
+			}
+			lastProbe = time.Now()
+			healthTimer.Reset(w.pqCfg.healthInterval)
+		case <-w.pqCheckCh:
+			if time.Since(lastProbe) < pqReactiveCheckCooldown {
+				continue
+			}
+			if !w.verifyActiveEphemeral(ctx) {
+				return ctx.Err() == nil
+			}
+			lastProbe = time.Now()
+			if !healthTimer.Stop() {
+				select {
+				case <-healthTimer.C:
+				default:
+				}
+			}
+			healthTimer.Reset(w.pqCfg.healthInterval)
+		}
+	}
+}
+
+func (w *Endpoint) verifyActiveEphemeral(ctx context.Context) bool {
+	eph := w.currentEphemeral()
+	if eph == nil {
+		return false
+	}
+	err := probePQEndpoint(ctx, eph.DialContext, w.pqCfg.serverAddr)
+	if err == nil {
+		return true
+	}
+	if ctx.Err() != nil {
+		return false
+	}
+	// Retry once after 1s to avoid reacting to a single transient UDP drop.
+	retryTimer := time.NewTimer(time.Second)
+	select {
+	case <-ctx.Done():
+		retryTimer.Stop()
+		return false
+	case <-retryTimer.C:
+	}
+	if err = probePQEndpoint(ctx, eph.DialContext, w.pqCfg.serverAddr); err == nil {
+		return true
+	}
+	if ctx.Err() != nil {
+		return false
+	}
+	w.logger.Warn("WireGuard PQ-PSK ephemeral tunnel unhealthy, re-enrolling: ", err)
+	w.deactivateEphemeral(eph)
+	return false
 }
 
 func (w *Endpoint) enrollAndActivate(ctx context.Context) error {
@@ -348,31 +476,56 @@ func (w *Endpoint) enrollAndActivate(ctx context.Context) error {
 		_ = newEp.Close()
 		return E.Cause(err, "post-start ephemeral PQ WireGuard endpoint")
 	}
+	if err := probePQEndpoint(ctx, newEp.DialContext, w.pqCfg.serverAddr); err != nil {
+		_ = newEp.Close()
+		return E.Cause(err, "verify ephemeral PQ WireGuard tunnel")
+	}
 
+	w.bindAccess.Lock()
 	w.pqMu.Lock()
 	if ctx.Err() != nil {
 		w.pqMu.Unlock()
+		w.bindAccess.Unlock()
 		_ = newEp.Close()
 		return ctx.Err()
 	}
 	old := w.ephemeral
+	prevDrain := w.draining
 	w.ephemeral = newEp
+	w.draining = old
 	addrs := append(slices.Clone(w.localAddresses), prefix)
 	w.pqAddrs.Store(&addrs)
 	w.active.Store(newEp)
 	w.pqMu.Unlock()
+	w.bindAccess.Unlock()
 
+	if prevDrain != nil {
+		_ = prevDrain.Close()
+	}
 	w.logger.Info("WireGuard PQ-PSK active on ", prefix)
 	if old != nil {
-		timer := time.NewTimer(3 * time.Second)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-		case <-timer.C:
-		}
-		_ = old.Close()
+		go func(drainEp *wireguard.Endpoint) {
+			timer := time.NewTimer(pqDrainGrace)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+			case <-timer.C:
+			}
+			w.closeDraining(drainEp)
+		}(old)
 	}
 	return nil
+}
+
+func (w *Endpoint) activeEndpoint() (*wireguard.Endpoint, error) {
+	if !w.started.Load() {
+		return nil, E.New("WireGuard is not ready yet")
+	}
+	ep := w.active.Load()
+	if w.pqCfg != nil && w.pqCfg.strict && ep == w.endpoint {
+		return nil, E.New("WireGuard PQ-PSK is not active yet (strict mode)")
+	}
+	return ep, nil
 }
 
 func (w *Endpoint) PreMatchFlow(network string, destination netip.Addr) adapter.PreMatchAction {
@@ -416,10 +569,11 @@ func (w *Endpoint) NewDNSPacket(payload []byte, source M.Socksaddr, destination 
 }
 
 func (w *Endpoint) WritePackets(packets [][]byte) error {
-	if !w.started.Load() {
-		return E.New("WireGuard is not ready yet")
+	ep, err := w.activeEndpoint()
+	if err != nil {
+		return err
 	}
-	return w.active.Load().WritePackets(packets)
+	return ep.WritePackets(packets)
 }
 
 func (w *Endpoint) NewConnectionEx(ctx context.Context, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
@@ -468,28 +622,34 @@ func (w *Endpoint) DialContext(ctx context.Context, network string, destination 
 	case N.NetworkUDP:
 		w.logger.InfoContext(ctx, "outbound packet connection to ", destination)
 	}
-	if !w.started.Load() {
-		return nil, E.New("WireGuard is not ready yet")
+	ep, err := w.activeEndpoint()
+	if err != nil {
+		return nil, err
 	}
-	ep := w.active.Load()
+	var conn net.Conn
 	if destination.IsDomain() {
-		destinationAddresses, err := w.dnsRouter.Lookup(ctx, destination.Fqdn, adapter.DNSQueryOptions{})
-		if err != nil {
-			return nil, err
+		destinationAddresses, lookupErr := w.dnsRouter.Lookup(ctx, destination.Fqdn, adapter.DNSQueryOptions{})
+		if lookupErr != nil {
+			return nil, lookupErr
 		}
-		return N.DialSerial(ctx, ep, network, destination, destinationAddresses)
+		conn, err = N.DialSerial(ctx, ep, network, destination, destinationAddresses)
 	} else if !destination.Addr.IsValid() {
 		return nil, E.New("invalid destination: ", destination)
+	} else {
+		conn, err = ep.DialContext(ctx, network, destination)
 	}
-	return ep.DialContext(ctx, network, destination)
+	if err != nil && ep != w.endpoint && ctx.Err() == nil {
+		w.notifyPQCheck()
+	}
+	return conn, err
 }
 
 func (w *Endpoint) ListenPacketWithDestination(ctx context.Context, destination M.Socksaddr) (net.PacketConn, netip.Addr, error) {
 	w.logger.InfoContext(ctx, "outbound packet connection to ", destination)
-	if !w.started.Load() {
-		return nil, netip.Addr{}, E.New("WireGuard is not ready yet")
+	ep, err := w.activeEndpoint()
+	if err != nil {
+		return nil, netip.Addr{}, err
 	}
-	ep := w.active.Load()
 	if destination.IsDomain() {
 		destinationAddresses, err := w.dnsRouter.Lookup(ctx, destination.Fqdn, adapter.DNSQueryOptions{})
 		if err != nil {

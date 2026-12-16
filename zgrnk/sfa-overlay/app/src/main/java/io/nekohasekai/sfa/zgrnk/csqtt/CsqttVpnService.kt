@@ -67,7 +67,7 @@ class CsqttVpnService : VpnService() {
                 }
             }
         }
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     private suspend fun startVpn(clientIp: String, dns: String) {
@@ -83,6 +83,11 @@ class CsqttVpnService : VpnService() {
                     .setMtu(CsqttConstants.DEFAULT_MTU)
                     .addAddress(clientIp, 32)
                     .addRoute("0.0.0.0", 0)
+                // Capture IPv6 inside the TUN so dual-stack mobile traffic does not leak outside the VPN.
+                runCatching {
+                    builder.addAddress("fd00:c507::2", 128)
+                    builder.addRoute("::", 0)
+                }
 
                 var validDnsServers = 0
                 dns.split(",").map { it.trim() }.filter { it.isNotEmpty() }.forEach { dnsServer ->
@@ -217,7 +222,8 @@ class CsqttVpnService : VpnService() {
     }
 
     override fun onDestroy() {
-        val unexpected = !stopRequested
+        val unexpected = !stopRequested && CsqttProcess.isDesiredRunning()
+        stopRequested = true
         serviceJob.cancel()
         stopVpn()
         if (unexpected) {

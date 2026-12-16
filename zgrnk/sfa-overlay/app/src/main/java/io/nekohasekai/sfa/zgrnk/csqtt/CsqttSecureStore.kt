@@ -20,6 +20,7 @@ class CsqttSecureStore(context: Context) {
     private val appContext = context.applicationContext
 
     companion object {
+        private val keyLock = Any()
         private const val KEY_ALIAS = CsqttConstants.SecureStore.KEY_ALIAS
         private const val ANDROID_KEYSTORE = CsqttConstants.SecureStore.ANDROID_KEYSTORE
         private const val TRANSFORMATION = CsqttConstants.SecureStore.TRANSFORMATION
@@ -32,6 +33,19 @@ class CsqttSecureStore(context: Context) {
     }
 
     fun encrypt(value: String): String {
+        return try {
+            encryptOnce(value)
+        } catch (_: Exception) {
+            // If Android Keystore invalidated the alias after an OS/lockscreen change,
+            // regenerate once instead of crashing the UI thread.
+            synchronized(keyLock) {
+                runCatching { keyStore.deleteEntry(KEY_ALIAS) }
+            }
+            encryptOnce(value)
+        }
+    }
+
+    private fun encryptOnce(value: String): String {
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
         val encrypted = cipher.doFinal(value.toByteArray(Charsets.UTF_8))
@@ -57,7 +71,7 @@ class CsqttSecureStore(context: Context) {
     }
 
     private fun getOrCreateKey(): SecretKey {
-        synchronized(appContext) {
+        synchronized(keyLock) {
             val existing = keyStore.getKey(KEY_ALIAS, null) as? SecretKey
             if (existing != null) return existing
 

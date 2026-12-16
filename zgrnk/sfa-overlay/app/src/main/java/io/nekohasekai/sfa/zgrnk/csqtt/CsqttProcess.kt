@@ -19,8 +19,10 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -47,13 +49,20 @@ object CsqttProcess {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val startStopMutex = Mutex()
 
+    @Volatile
     private var process: Process? = null
+    @Volatile
     private var generation = 0L
     @Volatile
     private var desiredRunning = false
+    @Volatile
     private var crashStreak = 0
+    @Volatile
     private var appContextRef: WeakReference<Context>? = null
+    @Volatile
     private var currentParams: CsqttParams? = null
+
+    fun isDesiredRunning(): Boolean = desiredRunning
 
     private fun activeContext(): Context? = appContextRef?.get()
 
@@ -80,17 +89,35 @@ object CsqttProcess {
         }
     }
 
+    /**
+     * Synchronous stop for mutual-exclusion hooks (e.g. BoxService.start()) so CSQTT's
+     * VpnService closes before sing-box establishes its own TUN. Returns immediately when
+     * CSQTT is already idle.
+     */
+    fun stopBlocking(timeoutMs: Long = 2_500L) {
+        val wasActive = desiredRunning || process != null
+        desiredRunning = false
+        if (!wasActive) return
+        runBlocking(Dispatchers.IO) {
+            withTimeoutOrNull(timeoutMs) {
+                startStopMutex.withLock { stopLocked() }
+            }
+        }
+    }
+
     private fun stopLocked() {
         generation++
         val p = process
         process = null
         activeContext()?.let { ctx ->
+            // stopService() is permitted even from background on Android 12+, unlike startService().
             runCatching {
-                ctx.startService(Intent(ctx, CsqttVpnService::class.java).apply { action = "STOP" })
+                ctx.stopService(Intent(ctx, CsqttVpnService::class.java))
             }
         }
         if (p != null) terminateProcess(p)
         CsqttCaptchaWebViewManager.onTunnelStop()
+        CsqttManualCaptchaWebViewManager.cancelCaptcha()
         _state.update { State(logTail = it.logTail) }
     }
 
@@ -108,8 +135,10 @@ object CsqttProcess {
     }
 
     private fun launchProcessLocked(context: Context, params: CsqttParams) {
-        if (params.peer.isBlank()) { failStart("Адрес сервера (peer) не указан"); return }
-        if (params.connectionPassword.isBlank()) { failStart("Пароль подключения не указан"); return }
+        val cleanPeer = params.peer.trim()
+        val cleanPassword = params.connectionPassword.trim()
+        if (cleanPeer.isBlank()) { failStart("Адрес сервера (peer) не указан"); return }
+        if (cleanPassword.isBlank()) { failStart("Пароль подключения не указан"); return }
         if (params.vkHashes.isEmpty()) { failStart("Хотя бы один VK-хеш обязателен"); return }
 
         val binaryPath = context.applicationInfo.nativeLibraryDir + "/" + CsqttConstants.BINARY_NAME
@@ -119,7 +148,7 @@ object CsqttProcess {
         // Upstream's UI has separate host + port fields (port defaulting to 46000); this
         // overlay merges them into one "host:port" field, so a bare host needs the same
         // fallback applied here instead.
-        val peerAddress = if (params.peer.contains(":")) params.peer else "${params.peer}:${CsqttConstants.DEFAULT_SERVER_PEER_PORT}"
+        val peerAddress = if (cleanPeer.contains(":")) cleanPeer else "$cleanPeer:${CsqttConstants.DEFAULT_SERVER_PEER_PORT}"
         val cmd = mutableListOf(
             binaryPath,
             "-peer", peerAddress,
@@ -139,7 +168,7 @@ object CsqttProcess {
         cmd.add("-turn-transport"); cmd.add(params.turnTransport)
         cmd.add("-vk-auth-mode"); cmd.add("vkcalls")
         cmd.add("-device-id"); cmd.add(readDeviceId(context))
-        cmd.add("-password"); cmd.add(params.connectionPassword)
+        cmd.add("-password"); cmd.add(cleanPassword)
         cmd.add("-captcha-mode"); cmd.add(CsqttConstants.CAPTCHA_MODE_AUTO)
 
         val pb = ProcessBuilder(cmd)

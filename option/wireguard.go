@@ -29,6 +29,7 @@ type WireGuardEndpointOptions struct {
 
 type WireGuardPQOptions struct {
 	Enabled        bool               `json:"enabled,omitempty"`
+	Strict         bool               `json:"strict,omitempty"`
 	Address        string             `json:"address,omitempty"`
 	ServerName     string             `json:"server_name,omitempty"`
 	CA             string             `json:"ca,omitempty"`
@@ -38,6 +39,7 @@ type WireGuardPQOptions struct {
 	CertPath       string             `json:"cert_path,omitempty"`
 	KeyPath        string             `json:"key_path,omitempty"`
 	RotateInterval badoption.Duration `json:"rotate_interval,omitempty"`
+	HealthInterval badoption.Duration `json:"health_interval,omitempty"`
 }
 
 type WireGuardPeer struct {
